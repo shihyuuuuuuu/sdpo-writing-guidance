@@ -4,6 +4,8 @@ Core SDPO update logic for live, single-user chat training.
 Owns the model, tokenizer, optimizer, and handles both
 generation (eval mode) and per-turn gradient updates (train mode).
 """
+import copy
+import json
 import os
 import shutil
 import threading
@@ -429,22 +431,51 @@ class OnlineSDPOUpdater:
     #  Checkpointing
     # ------------------------------------------------------------------ #
 
-    def save_checkpoint(self, tag: Optional[str] = None) -> str:
-        tag = tag or f"step_{self.step}"
-        ckpt_path = os.path.join(self.config.checkpoint_dir, tag)
-        os.makedirs(ckpt_path, exist_ok=True)
-
+    def save_merged_model(self, output_dir: str) -> None:
+        """Save a standalone merged Hugging Face model without training state."""
+        os.makedirs(output_dir, exist_ok=True)
         # Merge LoRA into base on CPU so the checkpoint is a standalone HF model
         # that can be loaded directly via AutoModelForCausalLM.from_pretrained().
         # Deep-copy to CPU to avoid disrupting the live training state or GPU memory.
         if self.config.use_lora:
             merged = copy.deepcopy(self.model).cpu().merge_and_unload()
-            merged.save_pretrained(ckpt_path)
+            merged.save_pretrained(output_dir)
             del merged
             torch.cuda.empty_cache()
         else:
-            self.model.save_pretrained(ckpt_path)
-        self.tokenizer.save_pretrained(ckpt_path)
+            self.model.save_pretrained(output_dir)
+        self.tokenizer.save_pretrained(output_dir)
+
+    def save_adapter(self, output_dir: str) -> None:
+        """Save the live LoRA adapter for reload-parity evaluation.
+
+        A merged model is convenient for Phase 2, but re-quantizing that
+        merged model is not numerically equivalent to the training-time
+        quantized base plus LoRA path.  Keep the adapter as the authoritative
+        reloadable representation when LoRA is enabled.
+        """
+        if not self.config.use_lora:
+            raise ValueError("save_adapter requires config.use_lora=True")
+        os.makedirs(output_dir, exist_ok=True)
+        self.model.save_pretrained(output_dir)
+        self.tokenizer.save_pretrained(output_dir)
+        with open(os.path.join(output_dir, "adapter_metadata.json"), "w", encoding="utf-8") as f:
+            json.dump({
+                "format_version": 1,
+                "base_model": self.config.model,
+                "use_lora": True,
+                "lora_r": self.config.lora_r,
+                "lora_alpha": self.config.lora_alpha,
+                "lora_target_modules": self.config.lora_target_modules,
+            }, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+
+    def save_checkpoint(self, tag: Optional[str] = None) -> str:
+        tag = tag or f"step_{self.step}"
+        ckpt_path = os.path.join(self.config.checkpoint_dir, tag)
+        self.save_merged_model(ckpt_path)
+        if self.config.use_lora:
+            self.save_adapter(os.path.join(ckpt_path, "adapter"))
 
         torch.save(
             {"optimizer_state_dict": self.optimizer.state_dict(), "step": self.step},

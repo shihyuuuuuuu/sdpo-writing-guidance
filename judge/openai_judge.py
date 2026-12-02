@@ -42,6 +42,7 @@ class OpenAIJudge(JudgeBase):
         api_key_env: str = "OPENAI_API_KEY",
         author: str = "Unknown author",
         language: str = "en",
+        author_works: str = "",
     ):
         super().__init__()
         api_key = os.environ.get(api_key_env)
@@ -56,6 +57,7 @@ class OpenAIJudge(JudgeBase):
         self.max_workers = int(max_workers)
         self.author = author
         self.language = language
+        self.author_works = author_works
         self.last_raw_outputs: List[str] = []
         # Raw generated rationales from the most recent generated-judging run.
         self.last_raw_outputs_ab: List[str] = []
@@ -69,12 +71,14 @@ class OpenAIJudge(JudgeBase):
         reference: str,
         candidate_a: str,
         candidate_b: str,
+        author_works: Optional[str] = None,
     ) -> tuple[int, str]:
         request = {
             "model": self.model,
             "messages": build_phase1_judge_messages(
                 context, reference, candidate_a, candidate_b,
                 author=self.author, language=self.language,
+                author_works=(self.author_works if author_works is None else author_works),
             ),
             "max_completion_tokens": self.max_output_tokens,
         }
@@ -102,12 +106,13 @@ class OpenAIJudge(JudgeBase):
         reference: str,
         candidate_a: str,
         candidate_b: str,
+        author_works: Optional[str] = None,
     ) -> tuple[int, str]:
         last_error: Optional[Exception] = None
         for attempt in range(self.max_retries):
             try:
                 return self._call_once(
-                    context, reference, candidate_a, candidate_b
+                    context, reference, candidate_a, candidate_b, author_works
                 )
             except Exception as error:
                 last_error = error
@@ -123,6 +128,7 @@ class OpenAIJudge(JudgeBase):
         completions_a: List[str],
         completions_b: List[str],
         references: Optional[List[str]] = None,
+        author_works: Optional[List[str]] = None,
         batch_size: int = 16,
         progress_callback: Optional[Callable[[int], None]] = None,
     ) -> List[int]:
@@ -130,6 +136,8 @@ class OpenAIJudge(JudgeBase):
         references = validate_pairwise_inputs(
             prompts, references, completions_a, completions_b
         )
+        if author_works is not None and len(author_works) != len(prompts):
+            raise ValueError("author_works must have the same length as prompts")
         final_decisions: List[int] = []
         self.last_raw_outputs_ab = []
         self.last_raw_outputs_ba = []
@@ -148,6 +156,7 @@ class OpenAIJudge(JudgeBase):
                         references[i],
                         completions_a[i],
                         completions_b[i],
+                        author_works[i] if author_works is not None else None,
                     ): i - start
                     for i in range(start, end)
                 }
@@ -158,6 +167,7 @@ class OpenAIJudge(JudgeBase):
                         references[i],
                         completions_b[i],
                         completions_a[i],
+                        author_works[i] if author_works is not None else None,
                     ): i - start
                     for i in range(start, end)
                 }

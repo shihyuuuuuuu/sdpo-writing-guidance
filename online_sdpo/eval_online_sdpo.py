@@ -16,9 +16,10 @@ import os
 import time
 
 from datasets import load_dataset
+from transformers import AutoTokenizer
 
 from judge import local_judge, openai_judge
-from .helpers.evaluator import Evaluator
+from .helpers.evaluator import Evaluator, RandomAuthorContextSampler
 from .helpers.logging import log_token_debug, print_first_example, print_train_step
 from .helpers.model import load_model_and_tokenizer
 from .helpers.parse_args import parse_args
@@ -43,7 +44,7 @@ def main():
     keys = {
         "model", "use_lora", "loss_mode", "model_vllm", "model_gpu",
         "vllm_gpu", "vllm_gpu_mem", "max_input_tokens", "max_new_tokens",
-        "temperature", "batch_size", "save_checkpoints", "language",
+        "temperature", "batch_size", "save_checkpoints", "save_best_checkpoint", "language",
         "max_grad_norm",
         "max_decay_steps", "scheduler_type", "warmup_steps", "min_lr_ratio",
     }
@@ -71,6 +72,7 @@ def main():
         max_new_tokens=args.max_new_tokens,
         temperature=0,
         eval_dir=args.eval_dir,
+        best_checkpoint_dir=os.path.join(args.checkpt_dir, "best_phase1"),
     )
 
     save_summary(args, config, train_ds, eval_ds)
@@ -90,6 +92,7 @@ def main():
             model=judge_hf,
             tokenizer=judge_tok,
             device=next(judge_hf.parameters()).device,
+            max_input_tokens=args.judge_max_input_tokens,
             author=author,
             language=args.language,
         )
@@ -101,6 +104,30 @@ def main():
         )
     else:
         raise ValueError(f"Invalid judge API provider: {args.judge_api_provider!r}")
+
+    # Optional style/reference context for every pairwise judge call. The
+    # sampler is created from the selected training split, so validation text
+    # is never used as the author's reference corpus.
+    if args.judge_author_context_tokens > 0:
+        sampler_tokenizer = (
+            judge_tok
+            if args.judge_api_provider == "local"
+            else AutoTokenizer.from_pretrained(args.judge_model, trust_remote_code=True)
+        )
+        sampler = RandomAuthorContextSampler(
+            train_ds,
+            sampler_tokenizer,
+            args.judge_author_context_tokens,
+            args.seed,
+        )
+        evaluator.set_author_context_sampler(sampler)
+        print(
+            f"[EVAL] Judge author context enabled: "
+            f"{args.judge_author_context_tokens} tokens/pair, "
+            f"source=train split, seed={args.seed}, "
+            f"pool_tokens={len(sampler.token_ids)}",
+            flush=True,
+        )
 
     # ── 6. Training loop ──
     print(

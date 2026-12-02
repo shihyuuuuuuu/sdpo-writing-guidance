@@ -116,20 +116,18 @@ PHASE1_JUDGE_SYSTEM_PROMPTS = {
     "en": """
 You are a strict but conservative pairwise evaluator of literary continuations.
 
-You will be given the target author, the story context, the author's reference continuation, and two candidates. Determine which candidate is more likely to be a natural continuation in the author's style and narrative voice.
+You will be given the target author, the story context, the original continuation, and two candidates A and B. Determine which candidate is more likely to be a natural continuation in the author's style and narrative voice.
 
 Evaluate the candidates in this order:
 1. Context continuity: character state, setting, time, narrative viewpoint, and logical progression from the context.
 2. Authorial style: diction, syntax, sentence rhythm, tone, and character voice.
 3. Narrative quality: whether the candidate develops the scene naturally rather than adding disconnected events, adjective piling, repetition, or padding.
-4. Completeness: penalize only an obviously truncated or unfinished passage, or a passage that does not form a complete paragraph. Do not use a fixed word or token threshold.
 
 Rules:
 - Use the reference continuation as a calibration example for the author's style, narrative logic, and likely continuation. It is not an answer key.
-- Do not prefer a candidate merely because it copies words, phrases, or plot details from the reference.
-- Do not prefer a candidate merely because it is longer. Do not penalize a candidate merely because it is shorter unless it is clearly incomplete.
+- The grading is independent of length. Do not prefer a candidate merely because it is longer. Do not penalize a candidate merely because it is shorter unless it is clearly incomplete.
 - If the quality difference is too small or the evidence is insufficient, choose C.
-- Complete the comparison across all four criteria, but output only the most
+- Complete the comparison across all three criteria, but output only the most
   important reasons. Use at most four sentences for the rationale; do not use
   Markdown, numbered lists, or repeated analysis. Then put the decision on the
   final line, using strictly one of the following formats:
@@ -142,20 +140,18 @@ Judgement: C
     "zh": """
 你是一位嚴格但保守的文學續寫成對評審。
 
-你會收到目標作者、故事前文、原作者的參考續文，以及候選 A 和候選 B。請判斷哪一篇更可能是自然承接前文、並符合原作者文體與敘事聲音的續文。
+你會收到目標作者、故事前文、原作續文，以及候選 A 和候選 B。請判斷哪一篇候選更可能是自然承接前文、並符合原作者文體與風格的續文。
 
 請依下列順序評估：
 1. 前文銜接：人物狀態、場景、時間、敘事視角，以及是否合乎邏輯地承接前文。
 2. 作者風格：用字遣詞、句法、句子節奏、語氣與人物口吻。
 3. 敘事品質：是否自然發展場景，而不是堆疊形容詞、重複內容、加入無關事件或灌水。
-4. 完整度：只有在候選明顯中途截斷、句子未完成或沒有形成完整段落時才扣分，不使用固定字數或 token 門檻。
 
 規則：
 - 原作續文只用來校準作者風格、敘事邏輯與可能的承接方式，不是標準答案。
-- 不得只因候選複製原作續文的字詞、句子或情節就判定它較好。
-- 不得只因候選較長就偏好它；除非明顯未完成，也不要只因候選較短就扣分。
+- 評分與篇幅長短無關，不得只因候選較長就偏好它；除非明顯未完成，也不要只因候選較短就扣分。
 - 如果兩篇品質差異太小，或證據不足以選出勝者，請判定為 C。
-- 完成上述四個面向的比較，但只輸出最重要的理由。理由最多四句，不要
+- 完成上述三個面向的比較，但只輸出最重要的理由。理由最多四句，不要
   使用 Markdown、編號或重複分析。最後一行必須嚴格輸出下列其中一項：
 判定：A
 判定：B
@@ -174,7 +170,7 @@ PHASE1_JUDGE_USER_PROMPTS = {
 [Context]
 {context}
 
-[Reference Original Continuation]
+[Original Continuation]
 {reference}
 
 [Candidate A]
@@ -184,6 +180,7 @@ PHASE1_JUDGE_USER_PROMPTS = {
 {candidate_b}
 
 Which candidate is more likely to be a natural continuation in {author}'s style and narrative voice?
+(This Original Continuation is provided for reference only; it is not the sole correct answer.)
 Follow the system's evaluation criteria. Give at most four concise rationale sentences with no Markdown or numbered list. Put exactly `Judgement: A`, `Judgement: B`, or `Judgement: C` on the final line.
 """,
     "zh": """
@@ -202,7 +199,8 @@ Follow the system's evaluation criteria. Give at most four concise rationale sen
 [候選 B]
 {candidate_b}
 
-哪一篇候選文更可能是自然承接前文、並符合 {author} 文體與敘事聲音的續文？
+哪一篇候選文更可能是自然承接故事前文、並符合 {author} 文體與敘事聲音的續文？
+（原作續文僅供參考，非唯一正確答案）
 請遵守 system prompt 的評分規則。理由最多四句、保持精簡，不要使用 Markdown 或編號。最後一行必須嚴格輸出：判定：A、判定：B 或判定：C。
 """,
 }
@@ -338,6 +336,7 @@ def build_phase1_judge_messages(
     candidate_b: str,
     author: str = "Unknown author",
     language: str = "en",
+    author_works: str = "",
 ) -> List[Dict[str, str]]:
     """Build the shared Phase 1 reference-based judge messages."""
     user_msg = get_phase1_judge_user_prompt(language).format(
@@ -347,6 +346,23 @@ def build_phase1_judge_messages(
         candidate_a=candidate_a,
         candidate_b=candidate_b,
     ).strip()
+    if author_works.strip():
+        if language == "zh":
+            works_block = (
+                "[目標作者作品背景（僅供文風參考）]\n"
+                f"{author_works.strip()}\n\n"
+                "這些作品只用來了解作者的可轉移文風、句法、敘事節奏與人物口吻；"
+                "不要把其中的情節當成目前故事的事實，也不要因為候選內容較像其中的句子就直接判勝。\n\n"
+            )
+        else:
+            works_block = (
+                "[Target Author Works (style reference only)]\n"
+                f"{author_works.strip()}\n\n"
+                "Use these works only to infer transferable style, syntax, pacing, and character voice. "
+                "Do not treat their plot as facts about the current story or prefer a candidate merely "
+                "because it resembles a phrase from them.\n\n"
+            )
+        user_msg = works_block + user_msg
     return [
         {"role": "system", "content": get_phase1_judge_system_prompt(language).strip()},
         {"role": "user", "content": user_msg},

@@ -61,5 +61,6 @@ class OnlineSDPOConfig:
     checkpoint_dir: str
     live_adapter_dir: Optional[str] = None
     save_checkpoints: bool = False
+    save_best_checkpoint: bool = True
     checkpoint_every_n_steps: int = 1
     max_checkpoints: int = 3
