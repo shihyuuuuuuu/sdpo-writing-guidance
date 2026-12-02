@@ -19,6 +19,7 @@ class JudgeBase(ABC):
         completions_a: List[str],
         completions_b: List[str],
         references: Optional[List[str]] = None,
+        author_works: Optional[List[str]] = None,
         batch_size: int = 16,
         progress_callback: Optional[Callable[[int], None]] = None,
     ) -> List[int]:

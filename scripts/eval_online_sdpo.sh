@@ -53,6 +53,8 @@ echo "Date:       $(date)"
 echo "Model:      $MODEL"
 echo "Judge model: $JUDGE_MODEL"
 echo "Judge API:   $JUDGE_API_PROVIDER"
+echo "Judge author context: $JUDGE_AUTHOR_CONTEXT_TOKENS tokens"
+echo "Judge max input: $JUDGE_MAX_INPUT_TOKENS tokens"
 echo "TRAIN_N:    $TRAIN_N"
 echo "EVAL_N:     $EVAL_N"
 echo "BATCH_SIZE: $BATCH_SIZE"
@@ -89,6 +91,8 @@ python_cmd=(
   --max_input_tokens "$MAX_INPUT_TOKENS"
   --max_new_tokens "$MAX_NEW_TOKENS"
   --temperature "$TEMPERATURE"
+  --judge_author_context_tokens "$JUDGE_AUTHOR_CONTEXT_TOKENS"
+  --judge_max_input_tokens "$JUDGE_MAX_INPUT_TOKENS"
 
 
   --train_jsonl "$DATA_DIR/train.jsonl"

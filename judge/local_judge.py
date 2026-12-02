@@ -32,6 +32,7 @@ class LocalJudge(JudgeBase):
         tie_margin: float = 0.05,
         author: str = "Unknown author",
         language: str = "en",
+        author_works: str = "",
     ):
         super().__init__()
         self.model = model.eval()
@@ -41,6 +42,7 @@ class LocalJudge(JudgeBase):
         self.tie_margin = tie_margin
         self.author = author
         self.language = language
+        self.author_works = author_works
         self.last_raw_outputs: List[str] = []
         # Raw generated rationales from the most recent generated-judging run.
         # Keep AB and BA separately so callers can inspect the symmetry check.
@@ -172,6 +174,7 @@ class LocalJudge(JudgeBase):
         completions_a: List[str],
         completions_b: List[str],
         references: Optional[List[str]] = None,
+        author_works: Optional[List[str]] = None,
         batch_size: int = 32, # BATCH
         progress_callback: Optional[Callable[[int], None]] = None,
     ) -> List[int]:
@@ -179,6 +182,8 @@ class LocalJudge(JudgeBase):
         references = validate_pairwise_inputs(
             prompts, references, completions_a, completions_b
         )
+        if author_works is not None and len(author_works) != len(prompts):
+            raise ValueError("author_works must have the same length as prompts")
         if self.tok.pad_token is None:
             self.tok.pad_token = self.tok.eos_token
 
@@ -193,15 +198,20 @@ class LocalJudge(JudgeBase):
             batch_references = references[start:end]
             batch_a = completions_a[start:end]
             batch_b = completions_b[start:end]
+            batch_author_works = (
+                author_works[start:end] if author_works is not None else None
+            )
 
             d_ab = self._get_generation_decisions(
-                batch_contexts, batch_references, batch_a, batch_b
+                batch_contexts, batch_references, batch_a, batch_b,
+                batch_author_works,
             )
             raw_ab = list(self.last_raw_outputs)
             if progress_callback is not None:
                 progress_callback(end - start)
             d_ba = self._get_generation_decisions(
-                batch_contexts, batch_references, batch_b, batch_a
+                batch_contexts, batch_references, batch_b, batch_a,
+                batch_author_works,
             )
             raw_ba = list(self.last_raw_outputs)
             if progress_callback is not None:
@@ -221,13 +231,18 @@ class LocalJudge(JudgeBase):
         references: List[str],
         candidates_a: List[str],
         candidates_b: List[str],
+        author_works: Optional[List[str]] = None,
     ) -> List[int]:
         messages_list = [
             build_phase1_judge_messages(
                 context, reference, candidate_a, candidate_b,
                 author=self.author, language=self.language,
-            ) for context, reference, candidate_a, candidate_b in zip(
-                contexts, references, candidates_a, candidates_b
+                author_works=(
+                    author_works[i] if author_works is not None else self.author_works
+                ),
+            )
+            for i, (context, reference, candidate_a, candidate_b) in enumerate(
+                zip(contexts, references, candidates_a, candidates_b)
             )
         ]
 

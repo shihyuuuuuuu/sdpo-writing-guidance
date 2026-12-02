@@ -29,6 +29,14 @@ def parse_args():
 
     p.add_argument("--max_input_tokens", type=int, required=True)
     p.add_argument("--max_new_tokens", type=int, required=True)
+    p.add_argument(
+        "--judge_max_input_tokens", type=int, required=True,
+        help="Maximum local-judge input length; increase this when adding author context.",
+    )
+    p.add_argument(
+        "--judge_author_context_tokens", type=int, required=True,
+        help="Random token span from training data added to each judge pair; 0 disables it.",
+    )
 
     # Data
     p.add_argument("--train_jsonl", type=str, required=True)
@@ -45,6 +53,12 @@ def parse_args():
     p.add_argument("--vllm_gpu_mem", type=float, required=True)
     # Output
     p.add_argument("--save_checkpoints", action="store_true")
+    p.add_argument(
+        "--save_best_checkpoint",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save the highest-scoring evaluation as checkpt_dir/best_phase1/.",
+    )
     p.add_argument("--checkpt_dir", type=str, required=True)
     p.add_argument("--eval_dir", type=str, required=True)
     p.add_argument("--debug_first_example", action="store_true",

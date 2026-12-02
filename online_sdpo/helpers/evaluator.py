@@ -1,4 +1,8 @@
+import json
 import os
+import random
+import shutil
+import tempfile
 import time
 from functools import cached_property
 from typing import Dict, List, Optional
@@ -14,6 +18,43 @@ from ..online_sdpo_updater import OnlineSDPOUpdater
 from prompts.prompt import build_phase1_judge_messages, build_phase1_messages
 
 
+class RandomAuthorContextSampler:
+    """Sample fixed-length token spans from the selected training examples."""
+
+    def __init__(self, train_ds, tokenizer, tokens: int, seed: int):
+        if tokens <= 0:
+            raise ValueError(f"tokens must be positive, got {tokens}")
+        texts = []
+        for example in train_ds:
+            for key in ("p_context", "p_next"):
+                value = str(example.get(key, "")).strip()
+                if value:
+                    texts.append(value)
+        if not texts:
+            raise ValueError("Training data has no p_context/p_next text to sample")
+
+        self.tokenizer = tokenizer
+        self.tokens = int(tokens)
+        self.seed = int(seed)
+        self.rng = random.Random(self.seed)
+        self.token_ids = tokenizer.encode(
+            "\n\n".join(texts), add_special_tokens=False
+        )
+        if len(self.token_ids) < self.tokens:
+            raise ValueError(
+                f"Training corpus has only {len(self.token_ids)} tokens, "
+                f"cannot sample {self.tokens} tokens"
+            )
+
+    def sample(self) -> str:
+        max_start = len(self.token_ids) - self.tokens
+        start = self.rng.randint(0, max_start)
+        return self.tokenizer.decode(
+            self.token_ids[start:start + self.tokens],
+            skip_special_tokens=True,
+        )
+
+
 class Evaluator:
     p_contexts: List[str]
     p_nexts: List[str]
@@ -23,7 +64,16 @@ class Evaluator:
     temperature: float
     eval_dir: str
 
-    def __init__(self, eval_ds, lang: str, max_new_tokens: int, temperature: float, eval_dir: str):
+    def __init__(
+        self,
+        eval_ds,
+        lang: str,
+        max_new_tokens: int,
+        temperature: float,
+        eval_dir: str,
+        best_checkpoint_dir: str,
+        author_context_sampler: Optional[RandomAuthorContextSampler] = None,
+    ):
         self.p_contexts = [ex["p_context"].strip() for ex in eval_ds]
         self.p_nexts = [ex["p_next"].strip() for ex in eval_ds]
         self.chats = [build_phase1_messages(c, lang) for c in self.p_contexts]
@@ -31,6 +81,78 @@ class Evaluator:
         self.max_new_tokens = max_new_tokens
         self.temperature = temperature
         self.eval_dir = eval_dir
+        self.best_checkpoint_dir = best_checkpoint_dir
+        self.author_context_sampler = author_context_sampler
+        self.last_author_works: List[str] = []
+        self._best_score = self._load_best_score()
+
+    def set_author_context_sampler(self, sampler: Optional[RandomAuthorContextSampler]):
+        self.author_context_sampler = sampler
+
+    def _load_best_score(self) -> Optional[float]:
+        selection_path = os.path.join(self.best_checkpoint_dir, "selection.json")
+        if not os.path.isfile(selection_path):
+            return None
+        with open(selection_path, encoding="utf-8") as f:
+            selection = json.load(f)
+        return float(selection.get("score"))
+
+    @staticmethod
+    def _selection_score(eval_metrics: Dict) -> Optional[float]:
+        n = eval_metrics.get("n", 0)
+        if not isinstance(n, int) or n <= 0:
+            return None
+        return (eval_metrics["wins_a"] - eval_metrics["wins_b"]) / n
+
+    def _save_best_checkpoint(
+        self,
+        eval_metrics: Dict,
+        updater: OnlineSDPOUpdater,
+        seed: int,
+    ) -> bool:
+        score = self._selection_score(eval_metrics)
+        if score is None or (
+            self._best_score is not None and score <= self._best_score
+        ):
+            return False
+
+        selection = {
+            "best_step": eval_metrics["step"],
+            "wins_a": eval_metrics["wins_a"],
+            "wins_b": eval_metrics["wins_b"],
+            "ties": eval_metrics["ties"],
+            "score": score,
+            "learning_rate": updater.optimizer.param_groups[0]["lr"],
+            "base_model": updater.config.model,
+            "loss_mode": updater.config.loss_mode,
+            "seed": seed,
+            "language": updater.config.language,
+        }
+        os.makedirs(os.path.dirname(self.best_checkpoint_dir), exist_ok=True)
+        staging_dir = tempfile.mkdtemp(
+            prefix=".best_phase1-", dir=os.path.dirname(self.best_checkpoint_dir),
+        )
+        try:
+            updater.save_merged_model(staging_dir)
+            if updater.config.use_lora:
+                updater.save_adapter(os.path.join(staging_dir, "adapter"))
+            with open(os.path.join(staging_dir, "selection.json"), "w", encoding="utf-8") as f:
+                json.dump(selection, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            if os.path.isdir(self.best_checkpoint_dir):
+                shutil.rmtree(self.best_checkpoint_dir)
+            os.replace(staging_dir, self.best_checkpoint_dir)
+        except Exception:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        self._best_score = score
+        print(
+            f"[EVAL @ step {eval_metrics['step']}] New best Phase 1 model "
+            f"(score={score:.4f}) saved → {self.best_checkpoint_dir}",
+            flush=True,
+        )
+        return True
 
     @property
     def base_completions(self) -> List[str]:
@@ -118,16 +240,23 @@ class Evaluator:
         eval_metrics["judge_time_s"] = round(judge_time, 1)
         eval_metrics["current_avg_tokens"] = round(current_avg_tokens, 2)
         eval_metrics["baseline_avg_tokens"] = round(baseline_avg_tokens, 2)
+        if self.author_context_sampler is not None:
+            eval_metrics["judge_author_context_tokens"] = self.author_context_sampler.tokens
+            eval_metrics["judge_author_context_seed"] = self.author_context_sampler.seed
+            eval_metrics["judge_author_context_source"] = "train_split"
         if step == 1:
             messages = build_phase1_judge_messages(
                 self.p_contexts[0], self.p_nexts[0], current_completions[0],
                 self.base_completions[0], author=judge.author, language=judge.language,
+                author_works=(self.last_author_works[0] if self.last_author_works else ""),
             )
             decisions = eval_metrics.get("decisions", [])
             print_first_judge(messages, decisions, judge)
         
         append_jsonl(eval_metrics_path, eval_metrics)
         print_eval_result(eval_metrics, eval_gen_time, judge_time)
+        if updater.config.save_best_checkpoint:
+            self._save_best_checkpoint(eval_metrics, updater, seed)
         eval_completion_record = self._get_eval_record(
             eval_metrics, judge, current_completions,
         )
@@ -196,6 +325,11 @@ class Evaluator:
         progress_desc: Optional[str] = None,
     ) -> Dict:
         """Run pairwise judge comparison, return metrics dict with per-example decisions."""
+        self.last_author_works = []
+        if self.author_context_sampler is not None:
+            self.last_author_works = [
+                self.author_context_sampler.sample() for _ in self.p_contexts
+            ]
         total_calls = 2 * len(self.p_contexts)
         progress = tqdm(
             total=total_calls,
@@ -210,6 +344,7 @@ class Evaluator:
                 references=self.p_nexts,
                 completions_a=current_completions,
                 completions_b=self.base_completions,
+                author_works=self.last_author_works or None,
                 progress_callback=progress.update,
             )
         finally:
