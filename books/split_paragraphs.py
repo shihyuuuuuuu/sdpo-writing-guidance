@@ -66,29 +66,48 @@ def load_tokenizer(model_name_or_path: str = DEFAULT_TOKENIZER) -> None:
     TOKENIZER = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=True)
 
 
+def _is_quote_balanced(text: str) -> bool:
+    """Return True when common Chinese/English quotes and brackets are balanced."""
+    pairs = (("「", "」"), ("『", "』"), ("“", "”"), ("（", "）"), ("(", ")"))
+    for open_ch, close_ch in pairs:
+        if text.count(open_ch) != text.count(close_ch):
+            return False
+    return text.count('"') % 2 == 0
+
+
 def find_split_position(text: str, max_tokens: int) -> int:
-    """Find the latest complete-sentence boundary within ``max_tokens``."""
-    best = 0
+    """Find the latest complete-sentence boundary within ``max_tokens``.
+
+    Prefers boundaries where quotes/parentheses are balanced so dialogue is not
+    cut mid-quote, falling back to any sentence boundary if none is balanced.
+    """
+    best_balanced = 0
+    best_any = 0
     for match in SENTENCE_END_RE.finditer(text):
         position = match.end()
         if token_count(text[:position]) <= max_tokens:
-            best = position
+            best_any = position
+            if _is_quote_balanced(text[:position]):
+                best_balanced = position
         else:
             break
-    if best:
-        return best
+    if best_balanced:
+        return best_balanced
+    if best_any:
+        return best_any
 
     # An unusually long sentence has no sentence boundary in range.  Prefer
     # an English whitespace boundary; otherwise use the largest character
     # prefix that remains within the token limit.
+    best_space = 0
     for match in re.finditer(r"\s+", text):
         position = match.start()
         if token_count(text[:position]) <= max_tokens:
-            best = position
+            best_space = position
         else:
             break
-    if best:
-        return best
+    if best_space:
+        return best_space
 
     for position in range(1, len(text) + 1):
         if token_count(text[:position]) > max_tokens:
@@ -114,50 +133,59 @@ def make_chunks(
     min_tokens: int = 150,
     max_tokens: int = 250,
 ) -> Iterator[tuple[str, str]]:
-    """Combine source paragraphs into token-sized chunks.
+    """Combine source paragraphs into contiguous token-sized chunks.
 
     A chunk never crosses a chapter boundary.  When adding a paragraph would
     exceed ``max_tokens``, split near the limit at sentence punctuation and
-    keep the remainder to combine with the following paragraph.  Chunks
-    shorter than ``min_tokens`` are discarded, including the final chunk of a
-    chapter.  Discarding happens after splitting, so the discarded text is
-    not merged into the following chunk.
+    keep the remainder to combine with the following paragraph.  Short pieces
+    are merged with an adjacent chunk in the same chapter instead of being
+    silently dropped in the middle of a scene, preserving strict contiguity.
     """
-    # 小於最小token 要去掉
     if min_tokens <= 0 or max_tokens < min_tokens:
         raise ValueError("需要符合 0 < min_tokens <= max_tokens")
 
     current = ""
     current_chapter = ""
+    chapter_chunks: list[str] = []
 
-    def flush() -> tuple[str, str] | None:
-        nonlocal current
-        if not current:
-            return None
-        result = (current_chapter, current)
-        current = ""
-        if token_count(result[1]) < min_tokens:
-            return None
-        return result
+    def emit_chapter() -> Iterator[tuple[str, str]]:
+        nonlocal current, chapter_chunks
+        if current:
+            if chapter_chunks and token_count(current) < min_tokens:
+                merged = f"{chapter_chunks[-1]}\n\n{current}"
+                if token_count(merged) <= int(max_tokens * 1.4):
+                    chapter_chunks[-1] = merged
+                else:
+                    chapter_chunks.append(current)
+            else:
+                chapter_chunks.append(current)
+            current = ""
+        for chunk in chapter_chunks:
+            if token_count(chunk) >= min_tokens:
+                yield current_chapter, chunk
+        chapter_chunks = []
 
     for chapter, paragraph in source:
-        if chapter != current_chapter and current:
-            result = flush()
-            if result:
-                yield result
+        if chapter != current_chapter and (current or chapter_chunks):
+            yield from emit_chapter()
 
         current_chapter = chapter
         candidate = paragraph if not current else f"{current}\n\n{paragraph}"
         while token_count(candidate) > max_tokens:
             position = find_split_position(candidate, max_tokens)
             piece, candidate = candidate[:position].strip(), candidate[position:].strip()
-            if piece and token_count(piece) >= min_tokens:
-                yield current_chapter, piece
+            if not piece:
+                break
+            if chapter_chunks and token_count(piece) < min_tokens:
+                merged = f"{chapter_chunks[-1]}\n\n{piece}"
+                if token_count(merged) <= int(max_tokens * 1.4):
+                    chapter_chunks[-1] = merged
+                    continue
+            chapter_chunks.append(piece)
         current = candidate
 
-    result = flush()
-    if result:
-        yield result
+    if current or chapter_chunks:
+        yield from emit_chapter()
 
 
 def split_file(

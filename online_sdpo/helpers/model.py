@@ -1,5 +1,10 @@
+"""Model loading and batched HuggingFace chat generation helpers."""
+
+from typing import Dict, List, Optional
+
 import torch
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
     BitsAndBytesConfig,
@@ -8,89 +13,100 @@ from transformers import (
 
 
 def load_model_and_tokenizer(model_name: str, gpu: str, attn: str = "sdpa"):
-    # 4-bit NF4 weights with bf16 computation
-    user_bnb_config = BitsAndBytesConfig(
+    """Load a 4-bit NF4 quantized CausalLM and left-padded tokenizer on ``cuda:<gpu>``."""
+    bnb_config = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_compute_dtype=torch.bfloat16,
         bnb_4bit_use_double_quant=True,
     )
-    device_map = {"": f"cuda:{gpu}"}
+    config = AutoConfig.from_pretrained(model_name)
+    if "text_config" in getattr(config, "sub_configs", {}) and hasattr(config, "get_text_config"):
+        config = config.get_text_config()
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
-        quantization_config=user_bnb_config,
+        config=config,
+        quantization_config=bnb_config,
         dtype=torch.bfloat16,
         attn_implementation=attn,
-        device_map=device_map,
+        device_map={"": f"cuda:{gpu}"},
     )
-    tok = AutoTokenizer.from_pretrained(model_name, use_fast=True, padding_side="left", truncation_side="left")
+    tok = AutoTokenizer.from_pretrained(
+        model_name, use_fast=True, padding_side="left", truncation_side="left",
+    )
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-
     return model, tok
+
 
 @torch.no_grad()
 def generate_chat_batch(
     model,
     tokenizer,
     device,
-    chats,
-    max_input_tokens,
-    max_new_tokens,
-    temperature,
-    top_p=0.8,
-):
+    chats: List[List[Dict[str, str]]],
+    max_input_tokens: int,
+    max_new_tokens: int,
+    temperature: float,
+    top_p: float = 0.8,
+    repetition_penalty: float = 1.0,
+    batch_size: Optional[int] = None,
+) -> List[str]:
+    """Generate chat completions, optionally chunked into ``batch_size`` mini-batches."""
+    if not chats:
+        return []
+    if batch_size is not None and len(chats) > batch_size:
+        outputs: List[str] = []
+        for start in range(0, len(chats), batch_size):
+            outputs.extend(
+                generate_chat_batch(
+                    model,
+                    tokenizer,
+                    device,
+                    chats[start:start + batch_size],
+                    max_input_tokens=max_input_tokens,
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    top_p=top_p,
+                    repetition_penalty=repetition_penalty,
+                )
+            )
+        return outputs
+
     prompt_texts = [
-        tokenizer.apply_chat_template(  # 加上 <|im_start|>...<|im_end|>
+        tokenizer.apply_chat_template(
             chat,
             tokenize=False,
-            add_generation_prompt=True, # 最後加上 <|im_start|>assistant\n<think>\n
-            enable_thinking=False,      # 加上 \n</think>\n\n，把 think 關起來
+            add_generation_prompt=True,
+            enable_thinking=False,
         )
         for chat in chats
     ]
-
-    enc = tokenizer(                    # encodes a batch of text into `input_ids`, `attention_mask`
+    enc = tokenizer(
         prompt_texts,
         return_tensors="pt",
         padding=True,
         truncation=True,
         max_length=max_input_tokens,
-        add_special_tokens=False,       # 已經使用 `apply_chat_template`，避免重複加上標籤
+        add_special_tokens=False,
     ).to(device)
 
-    # _print_tokens_length(enc["input_ids"], tokenizer, "Input")
     prompt_len = enc["input_ids"].shape[-1]
     gen_kwargs = {
         "max_new_tokens": max_new_tokens,
         "do_sample": temperature > 0,
+        "use_cache": True,
         "eos_token_id": tokenizer.eos_token_id,
         "pad_token_id": tokenizer.pad_token_id,
-        "presence_penalty": 0.2,
-        "repetition_penalty": 1.1,
     }
+    if repetition_penalty and repetition_penalty != 1.0:
+        gen_kwargs["repetition_penalty"] = repetition_penalty
     if temperature > 0:
-        gen_kwargs.update(
-            temperature=temperature,
-            top_p=top_p,
-            top_k=20,
-            min_p=0,
-        )
-    gen_config = GenerationConfig(**gen_kwargs)
+        gen_kwargs.update(temperature=temperature, top_p=top_p)
 
-    output_ids = model.generate(**enc, generation_config=gen_config)
+    output_ids = model.generate(**enc, generation_config=GenerationConfig(**gen_kwargs))
     generated_ids = output_ids[:, prompt_len:]
-    # _print_tokens_length(generated_ids, tokenizer, "Output")
     return [
         text.strip()
-        for text in tokenizer.batch_decode(
-            generated_ids,
-            skip_special_tokens=True,
-        )
+        for text in tokenizer.batch_decode(generated_ids, skip_special_tokens=True)
     ]
-
-def _print_tokens_length(token_ids, tokenizer, io: str) -> None:
-    actual_lengths = (token_ids != tokenizer.pad_token_id).sum(dim=-1).float()
-    avg_len = actual_lengths.mean().item()
-    max_len = int(actual_lengths.max().item())
-    print(f"{io} tokens(batch_size={len(token_ids)}): Avg.:{avg_len}, Max:{max_len}")

@@ -118,6 +118,8 @@ def write_html(record: dict, debug: dict, path: Path, example: int) -> None:
             f'title="{title}">{shown}</span>'
         )
 
+    inter = record.get("interactions", [{}])[example]
+    feedback_text = inter.get("critique") or inter.get("user_follow_up", "")
     body = "".join(spans)
     page = f"""<!doctype html>
 <meta charset="utf-8">
@@ -148,9 +150,9 @@ visual scale=±{scale:.4f} (P95 of |signal|; values beyond this are shown at max
 &nbsp; red=negative, blue=positive
 &nbsp; outliers clipped for color={outliers}</div>
 <div class="label">User prompt / context</div>
-<div class="context">{html.escape(str(record.get('interactions', [{}])[example].get('p_context', '')))}</div>
-<div class="label">User feedback (o)</div>
-<div class="context">{html.escape(str(record.get('interactions', [{}])[example].get('user_follow_up', '')))}</div>
+<div class="context">{html.escape(str(inter.get('p_context', '')))}</div>
+<div class="label">Critic feedback (o)</div>
+<div class="context">{html.escape(str(feedback_text))}</div>
 <div class="label">Token signal</div>
 <div class="text">{body}</div>
 <div class="legend">Hover a token to see its index, token id, and exact signal. Color is clipped only for readability; the exact value is in the tooltip.</div>

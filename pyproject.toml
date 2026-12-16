@@ -20,6 +20,10 @@ dependencies = [
     "transformers>=5.20,<5.21",
     "setuptools",
     "matplotlib",
+    "numpy",
+    "openai",
+    "python-dotenv",
+    "tqdm",
     "flash-linear-attention",
 ]
 

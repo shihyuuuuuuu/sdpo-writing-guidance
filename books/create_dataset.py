@@ -47,6 +47,12 @@ def parse_args() -> argparse.Namespace:
         help="One or more book names to use for validation (without .jsonl).",
     )
     parser.add_argument(
+        "--test",
+        nargs="*",
+        default=[],
+        help="Optional book names to use for held-out test.jsonl (without .jsonl).",
+    )
+    parser.add_argument(
         "--context_n",
         type=int,
         required=True,
@@ -199,23 +205,32 @@ def main() -> None:
         resolve_book_path(book, paragraphs_dir).resolve()
         for book in args.val
     ]
-    overlap = set(train_paths) & set(validation_paths)
+    test_paths = [
+        resolve_book_path(book, paragraphs_dir).resolve()
+        for book in args.test
+    ]
+    overlap = (
+        (set(train_paths) & set(validation_paths))
+        | (set(train_paths) & set(test_paths))
+        | (set(validation_paths) & set(test_paths))
+    )
     if overlap:
         raise ValueError(
-            "The same book appears in both train and validation: "
+            "The same book appears in multiple splits: "
             + ", ".join(str(path) for path in sorted(overlap))
         )
 
-    authors = {path.parent.name for path in train_paths + validation_paths}
+    authors = {path.parent.name for path in train_paths + validation_paths + test_paths}
     if len(authors) != 1:
         raise ValueError(
-            "All train and validation books must belong to the same author; "
+            "All train, validation, and test books must belong to the same author; "
             f"found: {', '.join(sorted(authors))}"
         )
     author = next(iter(authors))
 
     train_rows = build_split(args.train, paragraphs_dir, args.context_n)
     validation_rows = build_split(args.val, paragraphs_dir, args.context_n)
+    test_rows = build_split(args.test, paragraphs_dir, args.context_n) if args.test else []
     if not args.no_shuffle_train:
         random.Random(args.seed).shuffle(train_rows)
 
@@ -223,6 +238,8 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     write_jsonl(output_dir / "train.jsonl", train_rows)
     write_jsonl(output_dir / "validation.jsonl", validation_rows)
+    if test_rows:
+        write_jsonl(output_dir / "test.jsonl", test_rows)
 
     manifest = {
         "context_n": args.context_n,
@@ -230,8 +247,10 @@ def main() -> None:
         "author": author,
         "train_books": [path.stem for path in train_paths],
         "validation_books": [path.stem for path in validation_paths],
+        "test_books": [path.stem for path in test_paths],
         "train_examples": len(train_rows),
         "validation_examples": len(validation_rows),
+        "test_examples": len(test_rows),
         "train_shuffled": not args.no_shuffle_train,
         "source_format": "one JSON object per line with paragraph and optional metadata",
     }

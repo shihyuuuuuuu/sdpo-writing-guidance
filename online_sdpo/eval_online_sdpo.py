@@ -7,200 +7,224 @@ interactions are averaged into batched SDPO updates. Periodically evaluates
 the current model against the pre-training baseline using a judge.
 
 Usage:
-    python -m online_sdpo.eval_online_sdpo \
-        --train_jsonl data/helpsteer_prompts/train.jsonl \
-        --val_jsonl data/helpsteer_prompts/validation.jsonl \
-        --style concise_casual_beginner
+    .venv/bin/python -m online_sdpo.eval_online_sdpo \
+        --data_dir ./data/金庸/context_4 \
+        --loss_mode jsd \
+        --teacher_mode exemplar_critique \
+        --run_id my-phase1-run
 """
 import os
+import random
 import time
 
-from datasets import load_dataset
-from transformers import AutoTokenizer
+import numpy as np
+import torch
 
-from judge import local_judge, openai_judge
-from .helpers.evaluator import Evaluator, RandomAuthorContextSampler
-from .helpers.logging import log_token_debug, print_first_example, print_train_step
-from .helpers.model import load_model_and_tokenizer
+from prompts.writer import build_writer_messages
+from .helpers.dataset import Dataset, load_datasets
+from .helpers.evaluator import Evaluator
+from .helpers.judge_setup import build_judge
+from .helpers.logging import log_token_debug, print_run_banner, print_train_step
 from .helpers.parse_args import parse_args
 from .helpers.record import append_jsonl, save_summary
-from .online_sdpo_updater_config import OnlineSDPOConfig
+from .helpers.report import record_run_end, record_run_start
+from .helpers.teacher import TeacherSignalProvider
 from .online_sdpo_updater import OnlineSDPOUpdater
-from prompts.prompt import build_phase1_messages, build_phase1_teacher_messages
+from .online_sdpo_updater_config import OnlineSDPOConfig
 
 
-def prepare_ds(ds, args, n):
-    return ds.shuffle(seed=args.seed).select(range(min(n, len(ds))))
+def _set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _run_train_batch(
+    batch_start: int,
+    batch_end: int,
+    args,
+    ds: Dataset,
+    updater: OnlineSDPOUpdater,
+    teacher: TeacherSignalProvider,
+    train_steps_path: str,
+    token_debug_path: str,
+) -> dict:
+    """Generate responses, prepare teacher signals, run one SDPO batch update, and log metrics."""
+    batch_indices = list(range(batch_start, batch_end))
+    batch_examples = [ds.train_ds[i] for i in batch_indices]
+
+    p_contexts = [ex["p_context"].strip() for ex in batch_examples]
+    p_nexts = [ex["p_next"].strip() for ex in batch_examples]
+    writer_chats = [
+        build_writer_messages(
+            p_context, args.language, author=ds.author, author_rule=ds.author_rule,
+        )
+        for p_context in p_contexts
+    ]
+
+    if args.loss_mode == "sft":
+        responses = [""] * len(writer_chats)
+        gen_time = 0.0
+    else:
+        print("Generating assistant responses......")
+        t0 = time.time()
+        responses = updater.generate_responses_batch(writer_chats)
+        gen_time = time.time() - t0
+
+    exemplars_list, critiques_list, critic_time = teacher.prepare(
+        p_contexts, responses, p_nexts,
+    )
+    gen_time += critic_time
+
+    if batch_start == 0:
+        teacher.log_first_example(
+            writer_chats[0], p_nexts[0], exemplars_list[0], critiques_list[0],
+        )
+
+    batch_interactions = [
+        {
+            "messages_before_response": messages,
+            "assistant_response": response,
+            "p_next": p_next,
+            "p_context": p_context,
+            "exemplars": exemp,
+            "critique": crit,
+            "dataset_index": dataset_index,
+        }
+        for messages, response, p_context, p_next, exemp, crit, dataset_index in zip(
+            writer_chats, responses, p_contexts, p_nexts,
+            exemplars_list, critiques_list, batch_indices,
+        )
+    ]
+
+    metrics = updater.train_batch(batch_interactions)
+    token_debug = metrics.pop("token_debug", None)
+    for interaction in batch_interactions:
+        interaction.pop("messages_before_response", None)
+
+    metrics["gen_time_s"] = round(gen_time, 2)
+    metrics["interactions_seen"] = batch_end
+    metrics["interactions"] = batch_interactions
+
+    if token_debug is not None:
+        log_token_debug(
+            token_debug_path, metrics["step"], batch_end, batch_interactions, token_debug,
+        )
+
+    append_jsonl(train_steps_path, metrics)
+    print_train_step(metrics)
+    return metrics
 
 
 def main():
     args = parse_args()
+    _set_global_seed(args.seed)
+    os.makedirs(args.eval_dir, exist_ok=True)
+    print_run_banner(args)
 
     train_steps_path = os.path.join(args.eval_dir, "train_steps.jsonl")
     token_debug_path = os.path.join(args.eval_dir, "token_debug.jsonl")
-
-    # ── 1. Build config ──
-    args_dict = vars(args)
-    keys = {
-        "model", "use_lora", "loss_mode", "model_vllm", "model_gpu",
-        "vllm_gpu", "vllm_gpu_mem", "max_input_tokens", "max_new_tokens",
-        "temperature", "batch_size", "save_checkpoints", "save_best_checkpoint", "language",
-        "max_grad_norm",
-        "max_decay_steps", "scheduler_type", "warmup_steps", "min_lr_ratio",
-    }
-    config = OnlineSDPOConfig(
-        **{k: v for k, v in args_dict.items() if k in keys},
-        learning_rate=args.lr,
-        checkpoint_dir=os.path.join(args.checkpt_dir, "checkpoints"),
-        live_adapter_dir=os.path.join(args.eval_dir, "live_adapter"),
-    )
-    print("[EVAL] Initializing OnlineSDPOUpdater...", flush=True)
-
-    # ── 2. Load datasets ──
-    dsd = load_dataset("json", data_files={"train": args.train_jsonl, "validation": args.val_jsonl})
-    train_ds = dsd["train"]
-    eval_ds = dsd["validation"]
-    train_ds = prepare_ds(train_ds, args, args.train_n)
-    eval_ds = prepare_ds(eval_ds, args, args.eval_n)
-    author = train_ds[0].get("metadata", {}).get("author", "unknown")
-
-    # ── 3. Initiate updater and evaluator ──
-    updater = OnlineSDPOUpdater(config)
-    evaluator = Evaluator(
-        eval_ds=eval_ds,
-        lang=args.language,
-        max_new_tokens=args.max_new_tokens,
-        temperature=0,
-        eval_dir=args.eval_dir,
-        best_checkpoint_dir=os.path.join(args.checkpt_dir, "best_phase1"),
-    )
-
-    save_summary(args, config, train_ds, eval_ds)
-
-    # ── 4. Generate baseline from main model (before training) ──
-    print(f"[EVAL] Generating baseline completions ({len(evaluator.chats)} prompts)...", flush=True)
-    t0 = time.time()
-    evaluator.base_completions = evaluator.generate_completions(updater)
-    print(f"[EVAL] Baseline generation took {time.time() - t0:.1f}s  avg_len={evaluator.baseline_avg_len:.0f} chars", flush=True)
-
-    # ── 5. Initialize judge only ──
-    if args.judge_api_provider == "local":
-        print(f"[EVAL] Loading local judge: {args.judge_model}", flush=True)
-        judge_hf, judge_tok = load_model_and_tokenizer(args.judge_model, args.judge_gpu)
-        judge_hf.eval()
-        judge = local_judge.LocalJudge(
-            model=judge_hf,
-            tokenizer=judge_tok,
-            device=next(judge_hf.parameters()).device,
-            max_input_tokens=args.judge_max_input_tokens,
-            author=author,
-            language=args.language,
-        )
-    elif args.judge_api_provider == "openai":
-        judge = openai_judge.OpenAIJudge(
-            model=args.judge_model,
-            author=author,
-            language=args.language,
-        )
-    else:
-        raise ValueError(f"Invalid judge API provider: {args.judge_api_provider!r}")
-
-    # Optional style/reference context for every pairwise judge call. The
-    # sampler is created from the selected training split, so validation text
-    # is never used as the author's reference corpus.
-    if args.judge_author_context_tokens > 0:
-        sampler_tokenizer = (
-            judge_tok
-            if args.judge_api_provider == "local"
-            else AutoTokenizer.from_pretrained(args.judge_model, trust_remote_code=True)
-        )
-        sampler = RandomAuthorContextSampler(
-            train_ds,
-            sampler_tokenizer,
-            args.judge_author_context_tokens,
-            args.seed,
-        )
-        evaluator.set_author_context_sampler(sampler)
+    best_ckpt_dir = os.path.join(args.checkpt_dir, "best_phase1")
+    if os.path.isfile(train_steps_path):
         print(
-            f"[EVAL] Judge author context enabled: "
-            f"{args.judge_author_context_tokens} tokens/pair, "
-            f"source=train split, seed={args.seed}, "
-            f"pool_tokens={len(sampler.token_ids)}",
+            f"[WARN] Reusing existing eval_dir ({args.eval_dir}); new logs will append "
+            f"to existing JSONL files. Use a unique --run_id for clean runs.",
             flush=True,
         )
 
-    # ── 6. Training loop ──
-    print(
-        f"\n[EVAL] Starting training loop ({len(train_ds)} interactions, "
-        f"batch_size={args.batch_size})...\n",
-        flush=True,
-    )
+    # ── 1. Load datasets & build config using actual train split length ──
+    ds = load_datasets(args)
+    args.max_decay_steps = max(1, (len(ds.train_ds) + args.batch_size - 1) // args.batch_size)
+    config = OnlineSDPOConfig.from_args(args)
 
-    for batch_start in range(0, len(train_ds), args.batch_size):
-        batch_end = min(batch_start + args.batch_size, len(train_ds))
-        batch_examples = [train_ds[i] for i in range(batch_start, batch_end)]
-        batch_indices = list(range(batch_start, batch_end))
-
-        p_contexts = [ex["p_context"].strip() for ex in batch_examples]
-        p_nexts = [ex["p_next"].strip() for ex in batch_examples]
-        u_messages_list = [build_phase1_messages(p_context, args.language) for p_context in p_contexts]
-
-        # Generate assistant responses for the whole batch.
-        print("Generating assistant responses......")
-        t0 = time.time()
-        responses = updater.generate_responses_batch(u_messages_list)
-        gen_time = time.time() - t0
-
-        if batch_start == 0 and args.debug_first_example:
-            teacher_messages = build_phase1_teacher_messages(
-                u_messages_list[0], p_nexts[0], args.language,
-            )
-            print_first_example(teacher_messages, p_nexts[0])
-
-        batch_interactions = [
-            {
-                "messages_before_response": messages,
-                "assistant_response": response,
-                "p_next": p_next,
-                "p_context": p_context,
-                "dataset_index": dataset_index,
-            }
-            for messages, response, p_context, p_next, dataset_index in zip(
-                u_messages_list, responses, p_contexts, p_nexts, batch_indices,
-            )
-        ]
-
-        metrics = updater.train_batch(batch_interactions)
-        token_debug = metrics.pop("token_debug", None)
-        for i in batch_interactions:
-            i.pop("messages_before_response", None)
-
-        metrics["gen_time_s"] = round(gen_time, 2)
-        metrics["interactions_seen"] = batch_end
-        metrics["interactions"] = batch_interactions
-
-        if token_debug is not None:
-            log_token_debug(token_debug_path, metrics["step"], batch_end, batch_interactions, token_debug)
-        
-        append_jsonl(train_steps_path, metrics)
-        print_train_step(metrics)
-
-        # Periodic evaluation, counted in optimizer updates.
-        if args.eval_every > 0 and metrics["step"] % args.eval_every == 0:
-            evaluator.evaluate(
-                metrics["step"], batch_end, updater, args.seed, judge,
-            )
-
-    # ── 7. Final evaluation ──
-    final_step = updater.step
-    if args.eval_every > 0 and final_step % args.eval_every != 0:
-        evaluator.evaluate(
-            final_step, len(train_ds), updater, args.seed, judge,
+    # ── 2. Initialize updater & evaluators ──
+    print("[EVAL] Initializing OnlineSDPOUpdater...", flush=True)
+    updater = OnlineSDPOUpdater(config)
+    evaluator = Evaluator.from_args(args, ds.eval_ds, ds, best_ckpt_dir)
+    test_evaluator = (
+        Evaluator.from_args(
+            args,
+            ds.test_ds,
+            ds,
+            best_ckpt_dir,
+            eval_dir=os.path.join(args.eval_dir, "test"),
+            allow_save_best=False,
         )
+        if ds.test_ds is not None
+        else None
+    )
+    save_summary(args, config, ds.train_ds, ds.eval_ds)
+    record_run_start(args.eval_dir)
 
-    # ── 8. Save checkpoint ──
-    if args.save_checkpoints:
-        updater.save_checkpoint()
+    run_status = "completed"
+    run_error = None
+    try:
+        # ── 3. Generate pre-training baselines ──
+        evaluator.run_baseline(updater, label="EVAL")
+        if test_evaluator is not None:
+            test_evaluator.run_baseline(updater, label="TEST")
+
+        # ── 4. Initialize judge, gold ceiling & teacher signals ──
+        judge = build_judge(
+            args,
+            ds,
+            evaluator,
+            test_evaluator,
+            fallback_tokenizer=updater.tokenizer,
+        )
+        evaluator.evaluate_gold_ceiling(updater, args.seed, judge, split_name="val")
+        if test_evaluator is not None:
+            test_evaluator.evaluate_gold_ceiling(updater, args.seed, judge, split_name="test")
+
+        teacher = TeacherSignalProvider.from_args(args, ds, updater.tokenizer, judge=judge)
+
+        # ── 5. Training loop ──
+        print(
+            f"\n[EVAL] Starting training loop ({len(ds.train_ds)} interactions, "
+            f"batch_size={args.batch_size}, loss_mode={args.loss_mode}, "
+            f"teacher_mode={args.teacher_mode})...\n",
+            flush=True,
+        )
+        for batch_start in range(0, len(ds.train_ds), args.batch_size):
+            batch_end = min(batch_start + args.batch_size, len(ds.train_ds))
+            metrics = _run_train_batch(
+                batch_start=batch_start,
+                batch_end=batch_end,
+                args=args,
+                ds=ds,
+                updater=updater,
+                teacher=teacher,
+                train_steps_path=train_steps_path,
+                token_debug_path=token_debug_path,
+            )
+            if args.eval_every > 0 and metrics["step"] % args.eval_every == 0:
+                evaluator.evaluate(metrics["step"], batch_end, updater, args.seed, judge)
+
+        # ── 6. Final evaluation, checkpointing & held-out test ──
+        final_step = updater.step
+        if args.eval_every > 0 and final_step % args.eval_every != 0:
+            evaluator.evaluate(final_step, len(ds.train_ds), updater, args.seed, judge)
+
+        if test_evaluator is not None:
+            test_evaluator.evaluate_best_checkpoint(
+                updater=updater,
+                final_step=final_step,
+                interactions_seen=len(ds.train_ds),
+                seed=args.seed,
+                judge=judge,
+            )
+    except KeyboardInterrupt:
+        run_status = "interrupted"
+        raise
+    except Exception as exc:
+        run_status = "failed"
+        run_error = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        record_run_end(args.eval_dir, status=run_status, error=run_error)
+
 
 if __name__ == "__main__":
     main()
